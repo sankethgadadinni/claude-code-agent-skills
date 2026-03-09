@@ -1,22 +1,24 @@
 # Claude Code Streamlit File Analyzer
 
-This repo contains a Streamlit app that uploads files, stores them locally in a session directory, and asks the **Claude Agent SDK for Python** to analyze them using a project skill.
+This repo contains a Streamlit app that stores uploaded files in Azure Blob Storage, persists session metadata and conversation history in Postgres, and uses the Claude Agent SDK to analyze files within a resumable session.
 
 ## What it does
 
-- Uploads one or more local files through Streamlit
-- Saves them under `data/uploads/<session-id>/...`
-- Exposes a project skill in `.claude/skills/uploaded-file-analysis/SKILL.md`
-- Runs the Claude Code agent against **Amazon Bedrock** with project settings enabled
-- Shows the final answer, prompt, and agent transcript in the UI
-- Enforces an upload size limit and surfaces clearer runtime errors for production hosting
+- Creates durable app sessions backed by Postgres
+- Stores Claude session IDs so later prompts resume the same Claude conversation
+- Uploads files to Azure Blob Storage under a session-specific blob prefix
+- Generates SAS URLs for uploaded files and stores them with file metadata
+- Stores user queries and final Claude responses in session history
+- Shows the final answer, prompt, transcript, file metadata, and conversation history in the UI
 
 ## Requirements
 
 - Python 3.11+
+- PostgreSQL reachable through `DATABASE_URL`
+- Azure Blob Storage credentials through `AZURE_BLOB_CONNECTION_STRING`
+- Azure Blob container name through `AZURE_BLOB_CONTAINER`
 - AWS credentials with access to Amazon Bedrock
 - Claude model access enabled in your AWS account for the model you want to use
-- Claude Agent SDK dependencies from `requirements.txt`
 
 ## Install
 
@@ -24,7 +26,15 @@ This repo contains a Streamlit app that uploads files, stores them locally in a 
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+export DATABASE_URL=postgresql://user:password@host:5432/claude_file_analyzer
+export AZURE_BLOB_CONNECTION_STRING='DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net'
+export AZURE_BLOB_CONTAINER=claude-file-analyzer
 ```
+
+Optional Blob env vars:
+
+- `AZURE_BLOB_SESSION_PREFIX` defaults to `sessions`
+- `AZURE_BLOB_SAS_TTL_HOURS` defaults to `168`
 
 ## Run
 
@@ -32,7 +42,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Then open the local Streamlit URL, set your AWS Region, optionally pin a Bedrock model ID, upload one or more files, and click **Analyze files**.
+Then open the local Streamlit URL, create or select an app session, upload files into that session, and send a message to Claude.
 
 ## Docker
 
@@ -46,34 +56,25 @@ Run the container:
 
 ```bash
 docker run --rm -p 8501:8501 \
+  -e DATABASE_URL=postgresql://user:password@host:5432/claude_file_analyzer \
+  -e AZURE_BLOB_CONNECTION_STRING='DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net' \
+  -e AZURE_BLOB_CONTAINER=claude-file-analyzer \
   -e AWS_REGION=us-east-1 \
   -e AWS_ACCESS_KEY_ID=your-access-key-id \
   -e AWS_SECRET_ACCESS_KEY=your-secret-access-key \
-  -v "$(pwd)/data:/app/data" \
   claude-file-analyzer
 ```
 
-If you use AWS profiles or SSO-backed credentials, mount the relevant AWS config directory and set `AWS_PROFILE` instead of passing long-lived keys directly.
+## Storage model
 
-## Production notes
-
-- The Docker image runs as a non-root user and exposes Streamlit on port `8501`.
-- Container health is checked through `/_stcore/health`.
-- Uploaded files are written under `data/uploads/<session-id>`; mount `/app/data` if you need persistence across container restarts.
-- The default upload limit is `25 MB`. Override it with `MAX_UPLOAD_SIZE_MB`.
-- The app resets the Bedrock-related environment variables it manages between runs so one user session does not leak runtime settings into another.
-
-## AWS auth options in the UI
-
-- `Use current environment`: use your existing AWS auth chain such as `aws sso login`, shell env vars, or an attached IAM role
-- `AWS profile`: set `AWS_PROFILE` for this app session
-- `Access key + secret`: provide temporary or long-lived credentials directly in the UI
+- App session metadata and conversation turns are stored in Postgres.
+- Uploaded file binaries are stored in Azure Blob Storage.
+- File metadata stores `blob_name`, `blob_url`, `sas_url`, `sas_expires_at`, MIME type, and size.
+- SAS URLs are refreshed when needed and persisted back to Postgres for later use in the same app session.
 
 ## Notes
 
 - The app enables Bedrock mode by setting `CLAUDE_CODE_USE_BEDROCK=1` before invoking the Agent SDK.
 - The app sets `AWS_REGION` and `AWS_DEFAULT_REGION`, and can optionally set `ANTHROPIC_MODEL` to pin a specific Bedrock Claude model ID.
-- The app uses `setting_sources=["project"]` so the agent can discover the project skill.
-- The SDK is configured with `allowed_tools=["Skill", "Read", "Glob", "Grep", "Bash"]`.
-- `acceptEdits` is the default permission mode in the UI because it is safer than unrestricted execution.
-- The app does not pre-parse uploads locally. The agent is pointed at the saved session directory and inspects the uploaded files directly.
+- The agent prompt includes SAS URLs for uploaded files so the Claude agent can access them during the session.
+- The app does not keep uploaded files on the local filesystem as its primary storage path.

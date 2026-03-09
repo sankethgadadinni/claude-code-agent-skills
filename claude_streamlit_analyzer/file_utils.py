@@ -1,75 +1,40 @@
 from __future__ import annotations
 
-import mimetypes
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, Iterable
 from uuid import uuid4
 
 
 @dataclass(slots=True)
 class SavedUploadFile:
+    id: int | None
+    batch_id: str
     original_name: str
-    saved_path: Path
-    relative_path: str
+    blob_name: str
+    blob_url: str
+    sas_url: str
+    sas_expires_at: datetime | None
     size_bytes: int
     mime_type: str
 
 
 @dataclass(slots=True)
-class UploadSession:
+class UploadBatch:
     session_id: str
-    session_path: Path
-    relative_session_path: str
+    batch_id: str
+    blob_prefix: str
     files: list[SavedUploadFile]
 
 
-def save_uploaded_files(
-    upload_root: Path,
-    workspace_root: Path,
-    uploaded_files: Iterable[BinaryIO],
-    max_size_bytes: int | None = None,
-) -> UploadSession:
-    session_id = uuid4().hex
-    session_path = upload_root / session_id
-    session_path.mkdir(parents=True, exist_ok=True)
+def build_batch_id() -> str:
+    return uuid4().hex
 
-    files: list[SavedUploadFile] = []
-    used_names: set[str] = set()
 
-    for uploaded_file in uploaded_files:
-        original_name = getattr(uploaded_file, "name", "") or "uploaded-file"
-        safe_name = _dedupe_name(_safe_name(original_name), used_names)
-        saved_path = session_path / safe_name
-
-        if hasattr(uploaded_file, "seek"):
-            uploaded_file.seek(0)
-        file_bytes = uploaded_file.read()
-
-        if max_size_bytes is not None and len(file_bytes) > max_size_bytes:
-            max_size_mb = max_size_bytes / (1024 * 1024)
-            raise ValueError(f"File '{original_name}' exceeds the configured {max_size_mb:.0f} MB limit.")
-
-        saved_path.write_bytes(file_bytes)
-
-        mime_type, _ = mimetypes.guess_type(saved_path.name)
-        files.append(
-            SavedUploadFile(
-                original_name=original_name,
-                saved_path=saved_path,
-                relative_path=saved_path.relative_to(workspace_root).as_posix(),
-                size_bytes=len(file_bytes),
-                mime_type=mime_type or "application/octet-stream",
-            )
-        )
-
-    return UploadSession(
-        session_id=session_id,
-        session_path=session_path,
-        relative_session_path=session_path.relative_to(workspace_root).as_posix(),
-        files=files,
-    )
+def build_blob_name(*, blob_prefix: str, batch_id: str, original_name: str, used_names: set[str]) -> str:
+    safe_name = _dedupe_name(_safe_name(original_name), used_names)
+    return Path(blob_prefix, batch_id, safe_name).as_posix()
 
 
 def _safe_name(filename: str) -> str:

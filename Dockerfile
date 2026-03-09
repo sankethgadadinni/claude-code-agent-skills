@@ -17,12 +17,10 @@ RUN pip install --upgrade pip \
 
 COPY . .
 
-RUN mkdir -p /app/data/uploads \
-    && chown -R app:app /app
+RUN chown -R app:app /app
 
 USER app
 
 EXPOSE 8501
-
 
 CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"]

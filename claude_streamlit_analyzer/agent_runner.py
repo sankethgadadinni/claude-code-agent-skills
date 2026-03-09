@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Thread
 from typing import Any
 
-from claude_streamlit_analyzer.file_utils import UploadSession
+from claude_streamlit_analyzer.file_utils import SavedUploadFile
 
 
 ProgressCallback = Callable[[str], None]
@@ -22,7 +22,10 @@ class AnalysisError(RuntimeError):
 
 def analyze_file(
     project_root: Path,
-    upload_session: UploadSession,
+    app_session_id: str,
+    claude_session_id: str | None,
+    session_blob_prefix: str,
+    saved_files: list[SavedUploadFile],
     user_prompt: str,
     permission_mode: str,
     max_turns: int = 10,
@@ -39,7 +42,10 @@ def analyze_file(
         return _run_async(
             _analyze_file_async(
                 project_root=project_root,
-                upload_session=upload_session,
+                app_session_id=app_session_id,
+                claude_session_id=claude_session_id,
+                session_blob_prefix=session_blob_prefix,
+                saved_files=saved_files,
                 user_prompt=user_prompt,
                 permission_mode=permission_mode,
                 max_turns=max_turns,
@@ -54,7 +60,10 @@ def analyze_file(
 
 async def _analyze_file_async(
     project_root: Path,
-    upload_session: UploadSession,
+    app_session_id: str,
+    claude_session_id: str | None,
+    session_blob_prefix: str,
+    saved_files: list[SavedUploadFile],
     user_prompt: str,
     permission_mode: str,
     max_turns: int,
@@ -63,19 +72,29 @@ async def _analyze_file_async(
     transcript: list[str] = []
     assistant_text_parts: list[str] = []
     final_result: str | None = None
+    resolved_claude_session_id = claude_session_id
 
     ClaudeAgentOptions = _load_claude_agent_options()
-    prompt = _build_prompt(upload_session, user_prompt)
-    options = ClaudeAgentOptions(
-        cwd=str(project_root),
-        permission_mode=permission_mode,
-        max_turns=max_turns,
-        allowed_tools=ALLOWED_TOOLS,
-        setting_sources=["project"],
-        append_system_prompt=(
+    prompt = _build_prompt(
+        app_session_id=app_session_id,
+        session_blob_prefix=session_blob_prefix,
+        saved_files=saved_files,
+        user_prompt=user_prompt,
+    )
+    option_kwargs: dict[str, Any] = {
+        "cwd": str(project_root),
+        "permission_mode": permission_mode,
+        "max_turns": max_turns,
+        "allowed_tools": ALLOWED_TOOLS,
+        "setting_sources": ["project"],
+        "append_system_prompt": (
             "Use project skills when helpful. Prefer the uploaded file analysis skill before direct inspection."
         ),
-    )
+    }
+    if claude_session_id:
+        option_kwargs["resume"] = claude_session_id
+
+    options = ClaudeAgentOptions(**option_kwargs)
 
     async for message in _stream_query(prompt=prompt, options=options):
         rendered = _render_event(message)
@@ -83,6 +102,10 @@ async def _analyze_file_async(
             transcript.append(rendered)
             if progress_callback:
                 progress_callback(rendered)
+
+        message_session_id = _extract_session_id(message)
+        if message_session_id:
+            resolved_claude_session_id = message_session_id
 
         assistant_text = _extract_assistant_text(message)
         if assistant_text:
@@ -96,6 +119,7 @@ async def _analyze_file_async(
         "final_markdown": final_result or "\n\n".join(assistant_text_parts).strip(),
         "transcript": transcript,
         "prompt": prompt,
+        "claude_session_id": resolved_claude_session_id,
     }
 
 
@@ -105,25 +129,34 @@ async def _stream_query(prompt: str, options: Any) -> AsyncIterator[Any]:
         yield message
 
 
-def _build_prompt(upload_session: UploadSession, user_prompt: str) -> str:
+def _build_prompt(
+    *,
+    app_session_id: str,
+    session_blob_prefix: str,
+    saved_files: list[SavedUploadFile],
+    user_prompt: str,
+) -> str:
     lines = [
         "Analyze the uploaded files for this session and answer for a non-technical end user unless the files are code.",
-        f"Upload session directory: {upload_session.relative_session_path}",
-        f"Number of uploaded files: {len(upload_session.files)}",
+        f"Application session ID: {app_session_id}",
+        f"Blob storage prefix for this session: {session_blob_prefix}",
+        f"Number of uploaded files: {len(saved_files)}",
         "Read .claude/skills/uploaded-file-analysis/SKILL.md first, then follow it during analysis.",
-        "Inspect the uploaded files directly from the session directory. Do not assume any file format handling outside the files that exist.",
-        "If the session directory is empty, missing, or unreadable, say that explicitly.",
-        "Start by confirming which files are present in the session directory.",
+        "Use the SAS URLs below to access uploaded files directly when needed.",
+        "You may use Bash with curl or another CLI HTTP client to inspect SAS URLs if direct reading is needed.",
+        "If there are no uploaded files, say that explicitly before answering the user query.",
+        "Start by confirming which uploaded files are available for this session.",
         "Return these sections: TL;DR, Detailed Findings, Risks or Issues, Suggested Next Steps.",
     ]
 
-    for saved_file in upload_session.files:
+    for saved_file in saved_files:
         lines.append(
-            f"Uploaded file: {saved_file.relative_path} | original_name={saved_file.original_name} | "
-            f"mime_type={saved_file.mime_type} | size_bytes={saved_file.size_bytes}"
+            f"Uploaded file: blob_name={saved_file.blob_name} | original_name={saved_file.original_name} | "
+            f"mime_type={saved_file.mime_type} | size_bytes={saved_file.size_bytes} | "
+            f"blob_url={saved_file.blob_url} | sas_url={saved_file.sas_url}"
         )
 
-    lines.append("If any file content is partial or unreadable, say exactly what is missing.")
+    lines.append("If any file content is partial, inaccessible, expired, or unreadable, say exactly what is missing.")
 
     if user_prompt.strip():
         lines.append(f"Extra user focus: {user_prompt.strip()}")
@@ -197,6 +230,26 @@ def _extract_result_text(message: Any) -> str | None:
         text = result.get("text") or result.get("result")
         if isinstance(text, str) and text.strip():
             return text.strip()
+    return None
+
+
+def _extract_session_id(message: Any) -> str | None:
+    for attr in ("session_id", "sessionId"):
+        value = getattr(message, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
+    if hasattr(message, "model_dump"):
+        payload = message.model_dump(exclude_none=True)
+    elif isinstance(message, dict):
+        payload = message
+    else:
+        return None
+
+    for key in ("session_id", "sessionId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return None
 
 
